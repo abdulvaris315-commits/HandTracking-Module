@@ -1,0 +1,6 @@
+{
+  "name": "Kinetix Hand Controller",
+  "description": "Precision dual-hand MediaPipe tracking game controller, virtual steering wheel HUD, multi-game HTML5 arcade, and live Python generator.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
