@@ -44,13 +44,16 @@ const PRESET_LABELS: { id: SensitivityPreset; label: string; desc: string }[] = 
   { id: 'custom', label: 'Custom', desc: 'Manual slider tuning' },
 ];
 
-const HAND_SCOPES: HandScope[] = ['ANY', 'HAND_1', 'HAND_2', 'DUAL', 'FACE'];
+const HAND_SCOPES: HandScope[] = ['ANY', 'HAND_1', 'HAND_2', 'DUAL', 'FACE', 'BODY'];
 const TRIGGERS: GestureTrigger[] = [
   'OPEN_PALM',
   'PINCH',
   'FIST',
   'POINT',
   'THUMBS_UP',
+  'THUMB_DOWN',
+  'VICTORY',
+  'I_LOVE_YOU',
   'WHEEL_TILT',
   'SWIPE_LEFT',
   'SWIPE_RIGHT',
@@ -70,6 +73,10 @@ const TRIGGERS: GestureTrigger[] = [
   'HEAD_TILT_RIGHT',
   'HEAD_NOD',
   'HEAD_SHAKE',
+  'BODY_LEAN_LEFT',
+  'BODY_LEAN_RIGHT',
+  'HANDS_UP',
+  'CROUCH',
 ];
 
 const QUICK_KEY_OPTIONS: KeyCode[] = [

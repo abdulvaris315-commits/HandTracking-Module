@@ -38,29 +38,57 @@ function keyCodeToPynput(code: KeyCode): string {
   return `'${code.slice(0, 1).toLowerCase()}'`;
 }
 
-export const PIP_INSTALL_CMD = 'pip install opencv-python mediapipe pynput';
+export const PIP_INSTALL_CMD = 'pip install --upgrade mediapipe opencv-contrib-python numpy pynput';
+
+export function generateRequirementsTxt(): string {
+  return `# Kinetix Vision Controller - MediaPipe Tasks Python Dependencies (Python 3.9 - 3.14)
+mediapipe>=0.10.20
+opencv-contrib-python>=4.10.0
+numpy>=1.26.4
+absl-py~=2.3
+flatbuffers>=24.3.25
+pynput>=1.7.7
+`;
+}
+
+export function generateSwiftPackageSnippet(): string {
+  return `// swift-tools-version: 5.8
+// Add to your iOS 15+ Xcode project Package.swift (MediaPipe Tasks Vision 1.3.0)
+dependencies: [
+    .package(url: "https://github.com/google-ai-edge/mediapipe", from: "1.3.0")
+],
+targets: [
+    .target(
+        name: "YourApp",
+        dependencies: [
+            .product(name: "MediaPipeTasksVision", package: "mediapipe"),
+            .product(name: "MediaPipeTasksCommon", package: "mediapipe"),
+        ]
+    )
+]`;
+}
 
 export function generateWindowsInstallerBat(): string {
   return `@echo off
-title Kinetix Vision Controller Installer
+title Kinetix MediaPipe Tasks v1.3 Controller Installer
 echo ====================================================
-echo   Installing Kinetix OS Cursor ^& Game Controller
+echo   Installing Kinetix MediaPipe Tasks Vision Driver
 echo ====================================================
 python --version >nul 2>&1
 if errorlevel 1 (
-  echo [ERROR] Python 3.9+ not found. Install from https://www.python.org/downloads/
+  echo [ERROR] Python 3.9-3.14 not found. Install from https://www.python.org/downloads/
   pause
   exit /b 1
 )
-echo Installing required packages (opencv-python, mediapipe, pynput)...
-pip install --upgrade opencv-python mediapipe pynput
+echo Installing MediaPipe Tasks dependencies (mediapipe, opencv-contrib-python, numpy, pynput)...
+pip install --upgrade mediapipe opencv-contrib-python numpy pynput
 if errorlevel 1 (
   echo [ERROR] Package installation failed.
   pause
   exit /b 1
 )
 echo.
-echo Installation complete! Starting Kinetix Controller...
+echo Installation complete! Starting Kinetix Tasks Controller...
 echo Keep kinetix_controller.py in the same folder as this script.
 python "%~dp0kinetix_controller.py"
 pause
@@ -71,13 +99,13 @@ export function generateMacLinuxInstallerSh(): string {
   return `#!/usr/bin/env bash
 set -e
 echo "===================================================="
-echo "  Installing Kinetix OS Cursor & Game Controller"
+echo "  Installing Kinetix MediaPipe Tasks Vision Driver"
 echo "===================================================="
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "[ERROR] python3 is required. Please install Python 3.9+."
+  echo "[ERROR] python3 is required. Please install Python 3.9 - 3.14."
   exit 1
 fi
-python3 -m pip install --upgrade opencv-python mediapipe pynput
+python3 -m pip install --upgrade mediapipe opencv-contrib-python numpy pynput
 echo "Installed! Launching kinetix_controller.py..."
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 python3 "$SCRIPT_DIR/kinetix_controller.py"
@@ -104,6 +132,7 @@ export function generateHandControllerPython(profile: ControllerProfile): string
     .join('\n');
 
   const usesFace = enabledBindings.some((b) => b.handScope === 'FACE' || b.handScope === 'ANY');
+  const usesPose = enabledBindings.some((b) => b.handScope === 'BODY');
   const usesCursor = enabledBindings.some(
     (b) =>
       b.action === 'CURSOR_MOVE' ||
@@ -114,24 +143,37 @@ export function generateHandControllerPython(profile: ControllerProfile): string
   );
 
   return `"""
-Kinetix Vision Controller - Zero-Delay OS Mouse Cursor & PC Game Bridge
+Kinetix Vision Controller - MediaPipe Tasks Python API (v1.3.0 Architecture)
+Zero-Delay OS Mouse Cursor, Neural GestureRecognizer, 478-pt Face & BlazePose PC Game Bridge
 Profile: ${name} (Preset: ${gamePreset})
-Mode: ${handMode}-Hand + Face Mesh | Open Palm = STOP: ${palmStopDefault ? 'ON' : 'OFF'}
-Install: ${PIP_INSTALL_CMD}
+Mode: ${handMode}-Hand + Face Blendshapes + BlazePose | Open Palm = STOP: ${palmStopDefault ? 'ON' : 'OFF'}
+Python: 3.9 - 3.14 | Install: ${PIP_INSTALL_CMD}
 """
 
 import math
+import pathlib
 import threading
 import time
 import tkinter as tk
+import urllib.request
+
 import cv2
 import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision as mp_vision
 from pynput.keyboard import Controller as KeyboardController, Key
 from pynput.mouse import Button, Controller as MouseController
+
+# === Official MediaPipe Tasks Model Assets (auto-cached on first run) ===
+MODEL_DIR = pathlib.Path.home() / ".kinetix_models"
+GESTURE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task"
+FACE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
 
 # === Synced Profile & Zero-Delay Calibration Constants ===
 HAND_MODE = ${handMode}
 ENABLE_FACE = ${usesFace ? 'True' : 'False'}
+ENABLE_POSE = ${usesPose ? 'True' : 'False'}
 ENABLE_CURSOR = ${usesCursor ? 'True' : 'False'}
 PALM_STOP_DEFAULT = ${palmStopDefault ? 'True' : 'False'}
 
@@ -151,76 +193,94 @@ BINDINGS = [
 ${bindingLines || '    {"scope": "ANY", "trigger": "OPEN_PALM", "action": "STOP", "key": None},'}
 ]
 
-HAND_CONNECTIONS = mp.solutions.hands.HAND_CONNECTIONS
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20), (0, 17),
+]
+
+POSE_CONNECTIONS = [
+    (11, 12), (11, 13), (13, 15), (12, 14), (14, 16),
+    (11, 23), (12, 24), (23, 24),
+]
+
+
+def ensure_model(url: str, filename: str) -> str:
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    target = MODEL_DIR / filename
+    if not target.exists():
+        print(f"[Kinetix] Downloading MediaPipe Task model: {filename} ...")
+        urllib.request.urlretrieve(url, target)
+    return str(target)
 
 
 class OneEuroFilter:
-    """Velocity-adaptive filter: butter-smooth when steady, zero lag on fast flicks."""
+    """Velocity-adaptive One-Euro filter: silky smooth when steady, zero lag on fast flicks."""
 
     def __init__(self, min_cutoff=1.4, beta=1.8, d_cutoff=1.0):
         self.min_cutoff = min_cutoff
         self.beta = beta
         self.d_cutoff = d_cutoff
-        self.prev_x = None
-        self.prev_dx = 0.0
+        self.x_prev = None
+        self.dx_prev = 0.0
 
-    @staticmethod
-    def _alpha(dt, cutoff):
+    def _alpha(self, dt, cutoff):
         tau = 1.0 / (2.0 * math.pi * max(0.05, cutoff))
-        return 1.0 / (1.0 + tau / max(1e-3, dt))
+        return 1.0 / (1.0 + tau / max(0.001, dt))
 
     def filter(self, x, dt):
-        if self.prev_x is None or dt <= 0:
-            self.prev_x = x
-            self.prev_dx = 0.0
+        if self.x_prev is None or dt <= 0:
+            self.x_prev = x
             return x
         a_d = self._alpha(dt, self.d_cutoff)
-        dx = (x - self.prev_x) / dt
-        edx = a_d * dx + (1.0 - a_d) * self.prev_dx
-        self.prev_dx = edx
+        dx = (x - self.x_prev) / dt
+        edx = a_d * dx + (1.0 - a_d) * self.dx_prev
+        self.dx_prev = edx
         cutoff = self.min_cutoff + self.beta * abs(edx)
         a = self._alpha(dt, cutoff)
-        out = a * x + (1.0 - a) * self.prev_x
-        self.prev_x = out
-        return out
+        val = a * x + (1.0 - a) * self.x_prev
+        self.x_prev = val
+        return val
 
 
 class ThreadedCamera:
-    """Reads webcam frames on a dedicated background thread for minimal latency."""
+    """Dedicated capture thread so MediaPipe Tasks always receives the freshest zero-lag frame."""
 
-    def __init__(self, index=0):
-        self.cap = cv2.VideoCapture(index)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 360)
+    def __init__(self, src=0, width=960, height=540):
+        self.cap = cv2.VideoCapture(src)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         self.cap.set(cv2.CAP_PROP_FPS, 60)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.ok, self.frame = self.cap.read()
+        self.stopped = False
         self.lock = threading.Lock()
-        self.running = True
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
     def _loop(self):
-        while self.running:
-            ok, frame = self.cap.read()
+        while not self.stopped:
+            ok, frm = self.cap.read()
             if ok:
                 with self.lock:
-                    self.ok, self.frame = ok, frame
+                    self.ok, self.frame = ok, frm
             else:
-                time.sleep(0.005)
+                time.sleep(0.002)
 
     def read(self):
         with self.lock:
             return self.ok, None if self.frame is None else self.frame.copy()
 
     def release(self):
-        self.running = False
+        self.stopped = True
         self.thread.join(timeout=0.5)
         self.cap.release()
 
 
 class OSInputManager:
-    """Dispatches zero-delay keyboard & smooth OS mouse inputs with clean release on STOP/exit."""
+    """Thread-safe zero-delay OS keyboard & smooth mouse driver."""
 
     def __init__(self):
         self.kb = KeyboardController()
@@ -228,32 +288,30 @@ class OSInputManager:
         self.held_keys = set()
         self.left_down = False
         self.right_down = False
-        self.last_scroll_ts = 0.0
-
+        self.last_scroll = 0.0
         root = tk.Tk()
-        root.withdraw()
         self.screen_w = root.winfo_screenwidth()
         self.screen_h = root.winfo_screenheight()
         root.destroy()
 
-        self.cx_filter = OneEuroFilter(min_cutoff=1.3, beta=2.4)
-        self.cy_filter = OneEuroFilter(min_cutoff=1.3, beta=2.4)
+    def move_cursor(self, norm_x, norm_y):
+        px = int(max(0, min(self.screen_w - 1, norm_x * self.screen_w)))
+        py = int(max(0, min(self.screen_h - 1, norm_y * self.screen_h)))
+        self.mouse.position = (px, py)
 
-    def move_cursor_smooth(self, norm_x, norm_y, dt):
-        mx = max(0.0, min(1.0, 0.5 + (norm_x - 0.5) * CURSOR_GAIN))
-        my = max(0.0, min(1.0, 0.5 + (norm_y - 0.5) * CURSOR_GAIN))
-        sx = self.cx_filter.filter(mx, dt) * self.screen_w
-        sy = self.cy_filter.filter(my, dt) * self.screen_h
-        self.mouse.position = (int(sx), int(sy))
+    def sync_inputs(self, desired_keys, stop_all=False):
+        if stop_all:
+            desired_keys = set()
+        want_left = "MOUSE_LEFT" in desired_keys
+        want_right = "MOUSE_RIGHT" in desired_keys
+        now = time.time()
 
-    def sync(self, desired_keys, want_left, want_right, scroll_dir, now):
-        desired = set(k for k in desired_keys if k is not None)
-        for key in list(self.held_keys - desired):
-            self.kb.release(key)
-            self.held_keys.discard(key)
-        for key in list(desired - self.held_keys):
-            self.kb.press(key)
-            self.held_keys.add(key)
+        if "SCROLL_UP" in desired_keys and now - self.last_scroll > 0.08:
+            self.mouse.scroll(0, 2)
+            self.last_scroll = now
+        elif "SCROLL_DOWN" in desired_keys and now - self.last_scroll > 0.08:
+            self.mouse.scroll(0, -2)
+            self.last_scroll = now
 
         if want_left and not self.left_down:
             self.mouse.press(Button.left)
@@ -269,188 +327,120 @@ class OSInputManager:
             self.mouse.release(Button.right)
             self.right_down = False
 
-        if scroll_dir != 0 and now - self.last_scroll_ts > 0.08:
-            self.mouse.scroll(0, scroll_dir)
-            self.last_scroll_ts = now
+        kb_desired = {
+            k for k in desired_keys
+            if k is not None and not isinstance(k, str) or (isinstance(k, str) and len(k) == 1)
+        }
+        for k in list(self.held_keys - kb_desired):
+            self.kb.release(k)
+            self.held_keys.remove(k)
+        for k in list(kb_desired - self.held_keys):
+            self.kb.press(k)
+            self.held_keys.add(k)
 
     def release_all(self):
-        for key in list(self.held_keys):
-            try:
-                self.kb.release(key)
-            except Exception:
-                pass
-        self.held_keys.clear()
-        if self.left_down:
-            self.mouse.release(Button.left)
-            self.left_down = False
-        if self.right_down:
-            self.mouse.release(Button.right)
-            self.right_down = False
-
-
-class HandTrackerState:
-    def __init__(self):
-        self.fx = [OneEuroFilter(ONE_EURO_MIN_CUTOFF, ONE_EURO_BETA) for _ in range(21)]
-        self.fy = [OneEuroFilter(ONE_EURO_MIN_CUTOFF, ONE_EURO_BETA) for _ in range(21)]
-        self.prev_center = None
-        self.prev_scale = None
-        self.prev_time = None
-        self.last_dynamic_ts = 0.0
-        self.active_dynamic = "NONE"
-        self.is_pinching = False
-
-    def update(self, raw_lms, now, dt):
-        raw = [(lm.x, lm.y) for lm in raw_lms]
-        smoothed = [(self.fx[i].filter(raw[i][0], dt), self.fy[i].filter(raw[i][1], dt)) for i in range(21)]
-
-        wrist = raw[0]
-        mid_mcp = raw[9]
-        palm_scale = max(1e-4, math.hypot(mid_mcp[0] - wrist[0], mid_mcp[1] - wrist[1]))
-        cx = (wrist[0] + mid_mcp[0]) * 0.5
-        cy = (wrist[1] + mid_mcp[1]) * 0.5
-
-        dx = dscale = 0.0
-        if self.prev_center is not None and self.prev_time is not None:
-            step = max(1e-3, now - self.prev_time)
-            dx = (cx - self.prev_center[0]) / step
-            dscale = (palm_scale - (self.prev_scale or palm_scale)) / step
-
-        self.prev_center = (cx, cy)
-        self.prev_scale = palm_scale
-        self.prev_time = now
-
-        if now - self.last_dynamic_ts >= DEBOUNCE_SEC:
-            if dx > SWIPE_VELOCITY_THRESHOLD:
-                self.active_dynamic = "SWIPE_RIGHT"
-                self.last_dynamic_ts = now
-            elif dx < -SWIPE_VELOCITY_THRESHOLD:
-                self.active_dynamic = "SWIPE_LEFT"
-                self.last_dynamic_ts = now
-            elif dscale > SWIPE_VELOCITY_THRESHOLD * 0.30:
-                self.active_dynamic = "PUSH_FORWARD"
-                self.last_dynamic_ts = now
-            elif dscale < -SWIPE_VELOCITY_THRESHOLD * 0.30:
-                self.active_dynamic = "PULL_BACK"
-                self.last_dynamic_ts = now
-            elif now - self.last_dynamic_ts > DEBOUNCE_SEC * 1.3:
-                self.active_dynamic = "NONE"
-
-        pinch = dist2d(raw[4], raw[8]) / palm_scale
-        if not self.is_pinching and pinch < PINCH_THRESHOLD:
-            self.is_pinching = True
-        elif self.is_pinching and pinch > PINCH_THRESHOLD + 0.05:
-            self.is_pinching = False
-
-        pose = classify_pose(raw, self.is_pinching)
-        return {
-            "smoothed": smoothed,
-            "center": (cx, cy),
-            "index_tip": smoothed[8],
-            "pose": pose,
-            "dynamic": self.active_dynamic,
-        }
+        self.sync_inputs(set(), stop_all=True)
 
 
 def dist2d(a, b):
-    return math.hypot(a[0] - b[0], a[1] - b[1])
+    return math.hypot(a.x - b.x, a.y - b.y)
 
 
-def classify_pose(lms, is_pinching):
+def classify_hand(lms, neural_name, neural_score, is_pinching):
+    scale = max(0.035, dist2d(lms[0], lms[9]))
+    pinch_d = dist2d(lms[4], lms[8]) / scale
+    if not is_pinching and pinch_d < PINCH_THRESHOLD:
+        is_pinching = True
+    elif is_pinching and pinch_d > PINCH_THRESHOLD + 0.05:
+        is_pinching = False
+
     if is_pinching:
-        return "PINCH"
-    wrist = lms[0]
-    index_ext = dist2d(lms[8], wrist) > dist2d(lms[6], wrist) * 1.11
-    middle_ext = dist2d(lms[12], wrist) > dist2d(lms[10], wrist) * 1.11
-    ring_ext = dist2d(lms[16], wrist) > dist2d(lms[14], wrist) * 1.11
-    pinky_ext = dist2d(lms[20], wrist) > dist2d(lms[18], wrist) * 1.11
-    thumb_ext = dist2d(lms[4], lms[17]) > dist2d(lms[3], lms[17]) * 1.07
+        return "PINCH", is_pinching
 
-    ext_count = sum([index_ext, middle_ext, ring_ext, pinky_ext])
-    if ext_count >= 4:
-        return "OPEN_PALM"
-    if ext_count == 0 and thumb_ext and lms[4][1] < lms[2][1] - 0.015:
-        return "THUMBS_UP"
-    if ext_count == 0:
-        return "FIST"
-    if index_ext and not middle_ext and not ring_ext and not pinky_ext:
-        return "POINT"
-    return "NONE"
+    if neural_score >= 0.62:
+        neural_map = {
+            "Open_Palm": "OPEN_PALM",
+            "Closed_Fist": "FIST",
+            "Pointing_Up": "POINT",
+            "Thumb_Up": "THUMBS_UP",
+            "Thumb_Down": "THUMB_DOWN",
+            "Victory": "VICTORY",
+            "ILoveYou": "I_LOVE_YOU",
+        }
+        if neural_name in neural_map:
+            return neural_map[neural_name], is_pinching
 
+    wrist, pinky_mcp = lms[0], lms[17]
+    thumb = dist2d(lms[4], pinky_mcp) > dist2d(lms[3], pinky_mcp) * 1.07
+    idx = dist2d(lms[8], wrist) > dist2d(lms[6], wrist) * 1.11
+    mid = dist2d(lms[12], wrist) > dist2d(lms[10], wrist) * 1.11
+    rng = dist2d(lms[16], wrist) > dist2d(lms[14], wrist) * 1.11
+    pnk = dist2d(lms[20], wrist) > dist2d(lms[18], wrist) * 1.11
+    cnt = sum([idx, mid, rng, pnk])
 
-def classify_face_expressions(face_lms):
-    pts = [(lm.x, lm.y) for lm in face_lms]
-    eye_dist = max(1e-4, dist2d(pts[33], pts[263]))
-    mouth_open = dist2d(pts[13], pts[14]) / eye_dist
-    mouth_width = dist2d(pts[61], pts[291]) / eye_dist
-    left_ear = dist2d(pts[159], pts[145]) / max(1e-4, dist2d(pts[33], pts[133]))
-    right_ear = dist2d(pts[386], pts[374]) / max(1e-4, dist2d(pts[362], pts[263]))
-    brow_lift = ((pts[159][1] - pts[105][1]) + (pts[386][1] - pts[334][1])) * 0.5 / eye_dist
-    head_roll = math.degrees(math.atan2(pts[263][1] - pts[33][1], max(1e-4, pts[263][0] - pts[33][0])))
-
-    triggers = set()
-    t = FACE_EXPRESSION_THRESHOLD
-    blink_l = left_ear < (0.21 + (0.5 - t) * 0.08)
-    blink_r = right_ear < (0.21 + (0.5 - t) * 0.08)
-
-    if blink_l and blink_r:
-        triggers.add("BLINK_BOTH")
-    elif blink_l:
-        triggers.add("WINK_LEFT")
-    elif blink_r:
-        triggers.add("WINK_RIGHT")
-    if mouth_open > 0.20 + t * 0.16:
-        triggers.add("MOUTH_OPEN")
-    if mouth_width > 0.64 + t * 0.14:
-        triggers.add("SMILE")
-    if brow_lift > 0.24 + t * 0.08:
-        triggers.add("BROW_RAISE")
-    if "BROW_RAISE" in triggers and "MOUTH_OPEN" in triggers:
-        triggers.add("SURPRISED")
-    if head_roll < -14.0:
-        triggers.add("HEAD_TILT_LEFT")
-    elif head_roll > 14.0:
-        triggers.add("HEAD_TILT_RIGHT")
-    return triggers
-
-
-def compute_steering_deg(hands_data, calibrated_offset):
-    if HAND_MODE == 2 and len(hands_data) >= 2:
-        ordered = sorted(hands_data[:2], key=lambda h: h["center"][0])
-        left_pt, right_pt = ordered[0]["center"], ordered[1]["center"]
-        raw_deg = math.degrees(math.atan2(right_pt[1] - left_pt[1], max(1e-4, right_pt[0] - left_pt[0])))
-        return max(-90.0, min(90.0, raw_deg * 1.45 - calibrated_offset))
-    if len(hands_data) >= 1:
-        return max(-90.0, min(90.0, (hands_data[0]["center"][0] - 0.5) * 180.0 - calibrated_offset))
-    return 0.0
+    if cnt >= 4:
+        return "OPEN_PALM", is_pinching
+    if cnt == 0 and thumb and lms[4].y < lms[2].y - 0.018:
+        return "THUMBS_UP", is_pinching
+    if cnt == 0:
+        return "FIST", is_pinching
+    if idx and not (mid or rng or pnk):
+        return "POINT", is_pinching
+    return "NONE", is_pinching
 
 
 def main():
-    cam = ThreadedCamera(0)
-    hands_model = mp.solutions.hands.Hands(
-        static_image_mode=False,
-        max_num_hands=HAND_MODE,
-        model_complexity=0,
-        min_detection_confidence=0.55,
-        min_tracking_confidence=0.55,
-    )
-    face_model = (
-        mp.solutions.face_mesh.FaceMesh(
-            static_image_mode=False,
-            max_num_faces=1,
-            refine_landmarks=True,
-            min_detection_confidence=0.55,
+    gesture_model = ensure_model(GESTURE_MODEL_URL, "gesture_recognizer.task")
+    gesture_recognizer = mp_vision.GestureRecognizer.create_from_options(
+        mp_vision.GestureRecognizerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=gesture_model),
+            running_mode=mp_vision.RunningMode.VIDEO,
+            num_hands=HAND_MODE,
+            min_hand_detection_confidence=0.55,
+            min_hand_presence_confidence=0.55,
             min_tracking_confidence=0.55,
         )
-        if ENABLE_FACE
-        else None
     )
 
-    states = [HandTrackerState(), HandTrackerState()]
-    io = OSInputManager()
-    calibrated_offset = 0.0
-    prev_ts = time.perf_counter()
+    face_landmarker = None
+    if ENABLE_FACE:
+        face_model = ensure_model(FACE_MODEL_URL, "face_landmarker.task")
+        face_landmarker = mp_vision.FaceLandmarker.create_from_options(
+            mp_vision.FaceLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=face_model),
+                running_mode=mp_vision.RunningMode.VIDEO,
+                num_faces=1,
+                output_face_blendshapes=True,
+                min_face_detection_confidence=0.55,
+                min_face_presence_confidence=0.55,
+                min_tracking_confidence=0.55,
+            )
+        )
 
-    print(f"Kinetix running: ${name} | Open Palm = STOP ({PALM_STOP_DEFAULT}). Press 'c' to calibrate, 'q'/ESC to quit.")
+    pose_landmarker = None
+    if ENABLE_POSE:
+        pose_model = ensure_model(POSE_MODEL_URL, "pose_landmarker_lite.task")
+        pose_landmarker = mp_vision.PoseLandmarker.create_from_options(
+            mp_vision.PoseLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=pose_model),
+                running_mode=mp_vision.RunningMode.VIDEO,
+                num_poses=1,
+            )
+        )
+
+    cam = ThreadedCamera(0)
+    driver = OSInputManager()
+    cur_x_filter = OneEuroFilter(min_cutoff=1.4, beta=2.2)
+    cur_y_filter = OneEuroFilter(min_cutoff=1.4, beta=2.2)
+    steer_filter = OneEuroFilter(min_cutoff=ONE_EURO_MIN_CUTOFF, beta=ONE_EURO_BETA)
+
+    pinch_state = [False, False]
+    prev_centers = [None, None]
+    last_swipe_ts = [0.0, 0.0]
+    last_frame_ts = time.perf_counter()
+    start_ts = last_frame_ts
+
+    print("[Kinetix] MediaPipe Tasks Controller ACTIVE. Press 'q' in preview window to quit.")
 
     try:
         while True:
@@ -459,111 +449,145 @@ def main():
                 continue
 
             now = time.perf_counter()
-            dt = max(1e-3, now - prev_ts)
-            fps = 1.0 / dt
-            prev_ts = now
+            dt = max(0.001, min(0.05, now - last_frame_ts))
+            last_frame_ts = now
+            ts_ms = int((now - start_ts) * 1000)
 
             frame = cv2.flip(frame, 1)
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            hand_res = hands_model.process(rgb)
-            face_res = face_model.process(rgb) if face_model else None
             h, w, _ = frame.shape
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
+            gest_res = gesture_recognizer.recognize_for_video(mp_image, ts_ms)
             hands_data = []
-            if hand_res.multi_hand_landmarks:
-                for idx, lm_list in enumerate(hand_res.multi_hand_landmarks[:HAND_MODE]):
-                    data = states[idx].update(lm_list.landmark, now, dt)
-                    data["id"] = idx + 1
-                    hands_data.append(data)
-
-                    color = (248, 189, 56) if idx == 0 else (36, 191, 251)
-                    for a, b in HAND_CONNECTIONS:
-                        pa, pb = data["smoothed"][a], data["smoothed"][b]
-                        cv2.line(frame, (int(pa[0] * w), int(pa[1] * h)), (int(pb[0] * w), int(pb[1] * h)), color, 2)
+            if gest_res.hand_landmarks:
+                for idx, lms in enumerate(gest_res.hand_landmarks[:HAND_MODE]):
+                    cx = (lms[0].x + lms[9].x) * 0.5
+                    cy = (lms[0].y + lms[9].y) * 0.5
+                    top_g = gest_res.gestures[idx][0] if idx < len(gest_res.gestures) and gest_res.gestures[idx] else None
+                    g_name = top_g.category_name if top_g else "None"
+                    g_score = top_g.score if top_g else 0.0
+                    hands_data.append((cx, cy, lms, g_name, g_score))
+                hands_data.sort(key=lambda x: x[0])
 
             face_triggers = set()
-            if face_res and face_res.multi_face_landmarks:
-                flms = face_res.multi_face_landmarks[0].landmark
-                face_triggers = classify_face_expressions(flms)
+            if face_landmarker is not None:
+                f_res = face_landmarker.detect_for_video(mp_image, ts_ms)
+                if f_res.face_blendshapes:
+                    bs = {c.category_name: c.score for c in f_res.face_blendshapes[0]}
+                    smile = (bs.get("mouthSmileLeft", 0) + bs.get("mouthSmileRight", 0)) * 0.5
+                    jaw = bs.get("jawOpen", 0)
+                    brow = (bs.get("browInnerUp", 0) + bs.get("browOuterUpLeft", 0) + bs.get("browOuterUpRight", 0)) / 3.0
+                    blink_l = bs.get("eyeBlinkRight", 0)
+                    blink_r = bs.get("eyeBlinkLeft", 0)
+                    if smile > FACE_EXPRESSION_THRESHOLD:
+                        face_triggers.add("SMILE")
+                    if jaw > FACE_EXPRESSION_THRESHOLD:
+                        face_triggers.add("MOUTH_OPEN")
+                    if brow > FACE_EXPRESSION_THRESHOLD:
+                        face_triggers.add("BROW_RAISE")
+                    if blink_l > FACE_EXPRESSION_THRESHOLD + 0.08 and blink_r < FACE_EXPRESSION_THRESHOLD * 0.6:
+                        face_triggers.add("WINK_LEFT")
+                    if blink_r > FACE_EXPRESSION_THRESHOLD + 0.08 and blink_l < FACE_EXPRESSION_THRESHOLD * 0.6:
+                        face_triggers.add("WINK_RIGHT")
 
-            # Universal Open Palm STOP override
-            stopped = PALM_STOP_DEFAULT and any(hd["pose"] == "OPEN_PALM" for hd in hands_data)
+            body_triggers = set()
+            if pose_landmarker is not None:
+                p_res = pose_landmarker.detect_for_video(mp_image, ts_ms)
+                if p_res.pose_landmarks:
+                    plms = p_res.pose_landmarks[0]
+                    for a, b in POSE_CONNECTIONS:
+                        cv2.line(frame, (int(plms[a].x * w), int(plms[a].y * h)), (int(plms[b].x * w), int(plms[b].y * h)), (196, 181, 253), 2)
+                    ls, rs = plms[11], plms[12]
+                    tilt = math.degrees(math.atan2(rs.y - ls.y, max(0.04, abs(rs.x - ls.x))))
+                    if tilt < -8:
+                        body_triggers.add("BODY_LEAN_LEFT")
+                    elif tilt > 8:
+                        body_triggers.add("BODY_LEAN_RIGHT")
+                    if plms[15].y < ls.y - 0.08 and plms[16].y < rs.y - 0.08:
+                        body_triggers.add("HANDS_UP")
+
+            poses = []
+            dynamics = []
+            for idx, (cx, cy, lms, g_name, g_score) in enumerate(hands_data):
+                pose, pinch_state[idx] = classify_hand(lms, g_name, g_score, pinch_state[idx])
+                poses.append(pose)
+
+                dyn = "NONE"
+                if prev_centers[idx] is not None and (now - last_swipe_ts[idx]) >= DEBOUNCE_SEC:
+                    dx = (cx - prev_centers[idx][0]) / dt
+                    if dx > SWIPE_VELOCITY_THRESHOLD:
+                        dyn = "SWIPE_RIGHT"
+                        last_swipe_ts[idx] = now
+                    elif dx < -SWIPE_VELOCITY_THRESHOLD:
+                        dyn = "SWIPE_LEFT"
+                        last_swipe_ts[idx] = now
+                prev_centers[idx] = (cx, cy)
+                dynamics.append(dyn)
+
+                color = (94, 63, 244) if (PALM_STOP_DEFAULT and pose == "OPEN_PALM") else ((248, 189, 56) if idx == 0 else (36, 191, 251))
+                for a, b in HAND_CONNECTIONS:
+                    cv2.line(frame, (int(lms[a].x * w), int(lms[a].y * h)), (int(lms[b].x * w), int(lms[b].y * h)), color, 2)
+
+            stopped = PALM_STOP_DEFAULT and ("OPEN_PALM" in poses)
+            desired_keys = set()
+
             if not stopped:
-                for rule in BINDINGS:
-                    if rule["action"] == "STOP":
-                        trig = rule["trigger"]
-                        if any(hd["pose"] == trig or hd["dynamic"] == trig for hd in hands_data) or trig in face_triggers:
-                            stopped = True
-                            break
+                if ENABLE_CURSOR and len(hands_data) >= 1:
+                    tip = hands_data[0][2][8]
+                    mx = max(0.01, min(0.99, 0.5 + (tip.x - 0.5) * CURSOR_GAIN))
+                    my = max(0.01, min(0.99, 0.5 + (tip.y - 0.5) * CURSOR_GAIN))
+                    driver.move_cursor(cur_x_filter.filter(mx, dt), cur_y_filter.filter(my, dt))
 
-            if stopped:
-                io.release_all()
-                status_text = "STOPPED (OPEN PALM)"
-            else:
-                steer_deg = compute_steering_deg(hands_data, calibrated_offset)
-                desired_keys = []
-                want_left = False
-                want_right = False
-                scroll_dir = 0
-
+                raw_angle = 0.0
+                if HAND_MODE == 2 and len(hands_data) == 2:
+                    p1, p2 = hands_data[0], hands_data[1]
+                    raw_angle = math.degrees(math.atan2(p2[1] - p1[1], max(0.02, p2[0] - p1[0]))) * 1.45
+                elif len(hands_data) >= 1:
+                    raw_angle = (hands_data[0][0] - 0.5) * 160.0
+                steer_deg = steer_filter.filter(raw_angle, dt)
                 if steer_deg < -STEERING_DEADZONE_DEG and STEER_LEFT_KEY:
-                    desired_keys.append(STEER_LEFT_KEY)
+                    desired_keys.add(STEER_LEFT_KEY)
                 elif steer_deg > STEERING_DEADZONE_DEG and STEER_RIGHT_KEY:
-                    desired_keys.append(STEER_RIGHT_KEY)
+                    desired_keys.add(STEER_RIGHT_KEY)
 
-                if ENABLE_CURSOR and hands_data:
-                    tip = hands_data[0]["index_tip"]
-                    io.move_cursor_smooth(tip[0], tip[1], dt)
-
-                for rule in BINDINGS:
-                    if rule["action"] == "STOP":
+                for b in BINDINGS:
+                    if b["action"] == "STOP" or b["key"] is None:
                         continue
-                    scope = rule["scope"]
-                    trigger = rule["trigger"]
+                    scope, trig = b["scope"], b["trigger"]
                     matched = False
-                    if scope in ("FACE", "ANY") and trigger in face_triggers:
+                    if scope in ("FACE", "ANY") and trig in face_triggers:
                         matched = True
-                    if not matched and scope != "FACE":
-                        for hd in hands_data:
-                            if scope == "HAND_1" and hd["id"] != 1:
+                    if not matched and scope in ("BODY", "ANY") and trig in body_triggers:
+                        matched = True
+                    if not matched and scope not in ("FACE", "BODY"):
+                        for i in range(len(poses)):
+                            if scope == "HAND_1" and i != 0:
                                 continue
-                            if scope == "HAND_2" and hd["id"] != 2:
+                            if scope == "HAND_2" and i != 1:
                                 continue
-                            if hd["pose"] == trigger or hd["dynamic"] == trigger:
+                            if poses[i] == trig or dynamics[i] == trig:
                                 matched = True
                                 break
                     if matched:
-                        k = rule["key"]
-                        if k == "MOUSE_LEFT" or rule["action"] == "MOUSE_LEFT":
-                            want_left = True
-                        elif k == "MOUSE_RIGHT" or rule["action"] == "MOUSE_RIGHT":
-                            want_right = True
-                        elif k == "SCROLL_UP" or rule["action"] == "SCROLL_UP":
-                            scroll_dir = 2
-                        elif k == "SCROLL_DOWN" or rule["action"] == "SCROLL_DOWN":
-                            scroll_dir = -2
-                        elif k not in (None, "CURSOR_MOVE"):
-                            desired_keys.append(k)
+                        desired_keys.add(b["key"])
 
-                io.sync(desired_keys, want_left, want_right, scroll_dir, now)
-                status_text = f"FPS:{fps:4.1f} STEER:{steer_deg:+5.1f}deg"
+            driver.sync_inputs(desired_keys, stop_all=stopped)
 
-            cv2.putText(frame, status_text, (14, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (240, 248, 255), 2)
-            cv2.imshow("Kinetix Vision Controller", frame)
-
-            key_code = cv2.waitKey(1) & 0xFF
-            if key_code in (ord("q"), 27):
+            status_text = "STOP (OPEN PALM)" if stopped else f"ACTIVE: {', '.join(poses) or 'READY'} | FPS: {int(1.0 / dt)}"
+            cv2.putText(frame, status_text, (16, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (94, 63, 244) if stopped else (248, 189, 56), 2)
+            cv2.imshow("Kinetix MediaPipe Tasks Controller (Press Q to Quit)", frame)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
-            if key_code == ord("c") and hands_data:
-                calibrated_offset += compute_steering_deg(hands_data, calibrated_offset)
     finally:
-        io.release_all()
-        hands_model.close()
-        if face_model:
-            face_model.close()
+        driver.release_all()
         cam.release()
+        gesture_recognizer.close()
+        if face_landmarker is not None:
+            face_landmarker.close()
+        if pose_landmarker is not None:
+            pose_landmarker.close()
         cv2.destroyAllWindows()
-        print("Released all held keys/mouse buttons cleanly.")
 
 
 if __name__ == "__main__":

@@ -4,7 +4,10 @@ export type HandPose =
   | 'PINCH'
   | 'FIST'
   | 'POINT'
-  | 'THUMBS_UP';
+  | 'THUMBS_UP'
+  | 'THUMB_DOWN'
+  | 'VICTORY'
+  | 'I_LOVE_YOU';
 
 export type DynamicGesture =
   | 'NONE'
@@ -42,12 +45,19 @@ export type EyeGazeDirection =
   | 'LOOK_UP'
   | 'LOOK_DOWN';
 
+export type BodyStance = 'NEUTRAL' | 'HANDS_UP' | 'CROUCH';
+export type BodyLean = 'CENTER' | 'LEAN_LEFT' | 'LEAN_RIGHT';
+export type BackgroundMode = 'none' | 'blur' | 'obsidian';
+
 export type GestureTrigger =
   | 'OPEN_PALM'
   | 'PINCH'
   | 'FIST'
   | 'POINT'
   | 'THUMBS_UP'
+  | 'THUMB_DOWN'
+  | 'VICTORY'
+  | 'I_LOVE_YOU'
   | 'WHEEL_TILT'
   | 'SWIPE_LEFT'
   | 'SWIPE_RIGHT'
@@ -66,7 +76,11 @@ export type GestureTrigger =
   | 'HEAD_TILT_LEFT'
   | 'HEAD_TILT_RIGHT'
   | 'HEAD_NOD'
-  | 'HEAD_SHAKE';
+  | 'HEAD_SHAKE'
+  | 'BODY_LEAN_LEFT'
+  | 'BODY_LEAN_RIGHT'
+  | 'HANDS_UP'
+  | 'CROUCH';
 
 // Supports any standard DOM KeyboardEvent.code plus virtual mouse/system bindings
 export type KeyCode = string;
@@ -88,7 +102,7 @@ export type ActionName =
   | 'ATTACK'
   | 'CUSTOM';
 
-export type HandScope = 'ANY' | 'HAND_1' | 'HAND_2' | 'DUAL' | 'FACE';
+export type HandScope = 'ANY' | 'HAND_1' | 'HAND_2' | 'DUAL' | 'FACE' | 'BODY';
 
 export type SensitivityPreset = 'smooth' | 'balanced' | 'snappy' | 'custom';
 
@@ -126,6 +140,8 @@ export interface TrackedHand {
   palmScale: number;
   fingers: FingerStates;
   pose: HandPose;
+  neuralGesture: string;
+  neuralConfidence: number;
   dynamic: DynamicGesture;
   rollAngle: number;
 }
@@ -162,6 +178,31 @@ export interface TrackedFace {
   blinkCount: number;
 }
 
+export interface TrackedPose {
+  detected: boolean;
+  landmarks: Vec3[];
+  shoulderTiltDeg: number;
+  lean: BodyLean;
+  stance: BodyStance;
+  torsoY: number;
+}
+
+export interface DetectedObject {
+  label: string;
+  score: number;
+  box: { x: number; y: number; w: number; h: number };
+}
+
+export interface TaskBenchmarks {
+  handsMs: number;
+  faceMs: number;
+  poseMs: number;
+  objectsMs: number;
+  segmentMs: number;
+  totalMs: number;
+  delegate: 'GPU' | 'CPU';
+}
+
 export interface CursorTelemetry {
   x: number; // 0..1 screen normalized
   y: number; // 0..1 screen normalized
@@ -175,6 +216,9 @@ export interface ControllerTelemetry {
   hands: TrackedHand[];
   handCount: number;
   face: TrackedFace | null;
+  pose: TrackedPose | null;
+  objects: DetectedObject[];
+  benchmarks: TaskBenchmarks;
   cursor: CursorTelemetry;
   stoppedByPalm: boolean;
   fps: number;

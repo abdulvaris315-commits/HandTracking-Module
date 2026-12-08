@@ -1,6 +1,6 @@
 import { Camera, CameraOff, Loader2 } from 'lucide-react';
 
-export type AppTab = 'tracker' | 'mapper' | 'profiles';
+export type AppTab = 'tracker' | 'test' | 'mapper' | 'profiles';
 
 interface TopBarProps {
   activeTab: AppTab;
@@ -11,6 +11,7 @@ interface TopBarProps {
 
 const NAV_ITEMS: { id: AppTab; label: string }[] = [
   { id: 'tracker', label: 'Vision Tracker' },
+  { id: 'test', label: 'Test' },
   { id: 'mapper', label: 'Controls & Games' },
   { id: 'profiles', label: 'Install & Python' },
 ];

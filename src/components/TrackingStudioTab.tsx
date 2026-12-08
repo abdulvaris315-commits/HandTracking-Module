@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
+  Box,
   Camera,
   Circle,
   Crosshair,
   FlipHorizontal2,
   Grid3x3,
   Hand,
+  Layers,
   Maximize2,
   Minimize2,
   MousePointer2,
@@ -17,6 +20,7 @@ import {
 } from 'lucide-react';
 import { SmoothMeshRenderer } from '../engine/handTracker';
 import type {
+  BackgroundMode,
   ControllerTelemetry,
   SavedTelemetryClip,
   TelemetrySample,
@@ -32,6 +36,13 @@ interface TrackingStudioTabProps {
   onToggleHands: () => void;
   enableFace: boolean;
   onToggleFace: () => void;
+  enablePose: boolean;
+  onTogglePose: () => void;
+  enableObjects: boolean;
+  onToggleObjects: () => void;
+  backgroundMode: BackgroundMode;
+  onCycleBackgroundMode: () => void;
+  getMaskCanvas: () => HTMLCanvasElement | null;
   cursorEnabled: boolean;
   onToggleCursor: () => void;
   mirror: boolean;
@@ -71,6 +82,13 @@ export function TrackingStudioTab({
   onToggleHands,
   enableFace,
   onToggleFace,
+  enablePose,
+  onTogglePose,
+  enableObjects,
+  onToggleObjects,
+  backgroundMode,
+  onCycleBackgroundMode,
+  getMaskCanvas,
   cursorEnabled,
   onToggleCursor,
   mirror,
@@ -91,6 +109,7 @@ export function TrackingStudioTab({
 }: TrackingStudioTabProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fgBufferRef = useRef<HTMLCanvasElement | null>(null);
   const smoothMeshRef = useRef<SmoothMeshRenderer>(new SmoothMeshRenderer());
 
   const [showTrails, setShowTrails] = useState(true);
@@ -199,13 +218,73 @@ export function TrackingStudioTab({
           ctx.clearRect(0, 0, w, h);
 
           if (cameraState === 'active' && video && video.readyState >= 2) {
-            ctx.save();
-            if (mirror) {
-              ctx.translate(w, 0);
-              ctx.scale(-1, 1);
+            const maskCanvas = backgroundMode !== 'none' ? getMaskCanvas() : null;
+            if (backgroundMode !== 'none' && maskCanvas) {
+              // 1. Draw Studio Background (Blur or Obsidian Grid)
+              if (backgroundMode === 'blur') {
+                ctx.save();
+                ctx.filter = 'blur(16px) brightness(0.68)';
+                if (mirror) {
+                  ctx.translate(w, 0);
+                  ctx.scale(-1, 1);
+                }
+                ctx.drawImage(video, -16, -16, w + 32, h + 32);
+                ctx.restore();
+              } else {
+                const bgGrad = ctx.createRadialGradient(w * 0.5, h * 0.4, 20, w * 0.5, h * 0.5, w * 0.72);
+                bgGrad.addColorStop(0, '#121b2d');
+                bgGrad.addColorStop(1, '#06080e');
+                ctx.fillStyle = bgGrad;
+                ctx.fillRect(0, 0, w, h);
+                ctx.strokeStyle = 'rgba(56, 189, 248, 0.08)';
+                ctx.lineWidth = 1;
+                for (let x = 48; x < w; x += 48) {
+                  ctx.beginPath();
+                  ctx.moveTo(x, 0);
+                  ctx.lineTo(x, h);
+                  ctx.stroke();
+                }
+                for (let y = 48; y < h; y += 48) {
+                  ctx.beginPath();
+                  ctx.moveTo(0, y);
+                  ctx.lineTo(w, y);
+                  ctx.stroke();
+                }
+              }
+
+              // 2. Composite crisp foreground person cutout via MediaPipe Selfie Segmenter alpha mask
+              if (!fgBufferRef.current) {
+                fgBufferRef.current = document.createElement('canvas');
+              }
+              const fg = fgBufferRef.current;
+              if (fg.width !== w || fg.height !== h) {
+                fg.width = w;
+                fg.height = h;
+              }
+              const fctx = fg.getContext('2d');
+              if (fctx) {
+                fctx.clearRect(0, 0, w, h);
+                fctx.save();
+                fctx.globalCompositeOperation = 'source-over';
+                if (mirror) {
+                  fctx.translate(w, 0);
+                  fctx.scale(-1, 1);
+                }
+                fctx.drawImage(video, 0, 0, w, h);
+                fctx.globalCompositeOperation = 'destination-in';
+                fctx.drawImage(maskCanvas, 0, 0, w, h);
+                fctx.restore();
+                ctx.drawImage(fg, 0, 0, w, h);
+              }
+            } else {
+              ctx.save();
+              if (mirror) {
+                ctx.translate(w, 0);
+                ctx.scale(-1, 1);
+              }
+              ctx.drawImage(video, 0, 0, w, h);
+              ctx.restore();
             }
-            ctx.drawImage(video, 0, 0, w, h);
-            ctx.restore();
 
             const vig = ctx.createRadialGradient(w * 0.5, h * 0.5, w * 0.25, w * 0.5, h * 0.5, w * 0.72);
             vig.addColorStop(0, 'rgba(7, 9, 15, 0)');
@@ -307,7 +386,7 @@ export function TrackingStudioTab({
 
     rafId = requestAnimationFrame(renderFrame);
     return () => cancelAnimationFrame(rafId);
-  }, [cameraState, enableHands, mirror, paused, showFaceMesh, showTrails, telemetryRef, videoRef]);
+  }, [backgroundMode, cameraState, enableHands, getMaskCanvas, mirror, paused, showFaceMesh, showTrails, telemetryRef, videoRef]);
 
   const handleToggleRecording = () => {
     const rec = recRef.current;
@@ -435,6 +514,54 @@ export function TrackingStudioTab({
                 >
                   <ScanFace className="h-3.5 w-3.5" />
                   <span>Face</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onTogglePose}
+                  title="BlazePose 33-point full-body skeleton & shoulder tilt steering"
+                  className={`ios-spring inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                    enablePose
+                      ? 'border-violet-400/40 bg-violet-400/15 text-violet-200'
+                      : 'border-white/10 bg-white/[0.04] text-slate-400 hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <Activity className="h-3.5 w-3.5" />
+                  <span>Pose</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onToggleObjects}
+                  title="EfficientDet-Lite0 real-time object detection"
+                  className={`ios-spring inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                    enableObjects
+                      ? 'border-amber-400/40 bg-amber-400/15 text-amber-200'
+                      : 'border-white/10 bg-white/[0.04] text-slate-400 hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <Box className="h-3.5 w-3.5" />
+                  <span>Objects</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onCycleBackgroundMode}
+                  title="MediaPipe Selfie Segmentation background effect"
+                  className={`ios-spring inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                    backgroundMode !== 'none'
+                      ? 'border-sky-400/40 bg-sky-400/15 text-sky-200'
+                      : 'border-white/10 bg-white/[0.04] text-slate-400 hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>
+                    {backgroundMode === 'none'
+                      ? 'BG: Off'
+                      : backgroundMode === 'blur'
+                        ? 'BG: Blur'
+                        : 'BG: Studio'}
+                  </span>
                 </button>
 
                 <div className="flex items-center rounded-lg border border-white/10 bg-white/[0.04] p-0.5">
@@ -587,10 +714,10 @@ export function TrackingStudioTab({
                 <div className="absolute inset-0 flex items-center justify-center p-6">
                   <div className="glass-surface max-w-md w-full rounded-2xl p-6 text-center">
                     <h2 className="text-lg font-bold text-slate-50">
-                      Hands, Face & Smooth Cursor Module
+                      MediaPipe Tasks 1.3.0 Vision Studio
                     </h2>
                     <p className="mt-2 text-xs leading-relaxed text-slate-300">
-                      One-Euro 60fps interpolated 21-point hands and 478-point face mesh. Open Palm stops all output by default; customize every game control in Controls & Games.
+                      Simultaneous neural GestureRecognizer, 478-point Face Landmarker, 33-point BlazePose body tracking, EfficientDet object detection, and live Selfie Segmentation — all on-device.
                     </p>
                     <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                       <button
@@ -740,6 +867,108 @@ export function TrackingStudioTab({
               </div>
             </section>
           </div>
+
+          {/* MediaPipe Tasks Pipeline: Neural Gestures · BlazePose · Objects · Latency Profiler */}
+          <section className="glass-surface rounded-2xl p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
+              <h2 className="text-sm font-semibold text-slate-100">
+                MediaPipe Tasks Pipeline &amp; Benchmarks
+              </h2>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums text-slate-400">
+                <span>Runtime: <strong className="text-sky-300">{telemetry.benchmarks.delegate}</strong></span>
+                <span aria-hidden="true">·</span>
+                <span>Total: <strong className="text-slate-100">{telemetry.benchmarks.totalMs.toFixed(1)} ms</strong></span>
+                <span aria-hidden="true">·</span>
+                <span>H {telemetry.benchmarks.handsMs}ms</span>
+                <span aria-hidden="true">·</span>
+                <span>F {telemetry.benchmarks.faceMs}ms</span>
+                {enablePose && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>P {telemetry.benchmarks.poseMs}ms</span>
+                  </>
+                )}
+                {enableObjects && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>Obj {telemetry.benchmarks.objectsMs}ms</span>
+                  </>
+                )}
+                {backgroundMode !== 'none' && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>Seg {telemetry.benchmarks.segmentMs}ms</span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3 font-mono text-xs tabular-nums">
+              {/* Neural GestureRecognizer Readout */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-slate-400">Neural GestureRecognizer</div>
+                {[hand1, hand2].map((h, idx) => (
+                  <div key={idx} className="flex items-center justify-between text-xs">
+                    <span className={idx === 0 ? 'text-sky-300' : 'text-amber-300'}>H{idx + 1}</span>
+                    <span className="truncate px-2 text-slate-200">
+                      {h && h.neuralGesture !== 'None' ? h.neuralGesture : h ? h.pose : '—'}
+                    </span>
+                    <span className="text-slate-400">
+                      {h && h.neuralConfidence > 0 ? `${Math.round(h.neuralConfidence * 100)}%` : '0%'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {/* BlazePose 33-Point Body Telemetry */}
+              <div className="space-y-1.5 border-t border-white/8 pt-3 md:border-l md:border-t-0 md:pl-4 md:pt-0">
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span>BlazePose (33 pts)</span>
+                  <span className={enablePose ? 'text-violet-300' : 'text-slate-500'}>
+                    {enablePose ? (telemetry.pose?.detected ? 'TRACKING' : 'SEARCHING') : 'OFF'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-400">Shoulder Tilt</span>
+                  <span className="text-slate-100">
+                    {telemetry.pose?.detected
+                      ? `${telemetry.pose.shoulderTiltDeg >= 0 ? '+' : ''}${telemetry.pose.shoulderTiltDeg.toFixed(1)}°`
+                      : '0.0°'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-400">Lean / Stance</span>
+                  <span className="text-violet-200">
+                    {telemetry.pose?.detected ? `${telemetry.pose.lean} · ${telemetry.pose.stance}` : '—'}
+                  </span>
+                </div>
+              </div>
+
+              {/* EfficientDet Object Detection */}
+              <div className="space-y-1.5 border-t border-white/8 pt-3 md:border-l md:border-t-0 md:pl-4 md:pt-0">
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span>EfficientDet Objects</span>
+                  <span className={enableObjects ? 'text-amber-300' : 'text-slate-500'}>
+                    {enableObjects ? `${telemetry.objects.length} found` : 'OFF'}
+                  </span>
+                </div>
+                {telemetry.objects.length === 0 ? (
+                  <div className="text-[11px] text-slate-500">
+                    {enableObjects ? 'Hold any object in frame...' : 'Toggle Objects in toolbar'}
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {telemetry.objects.slice(0, 2).map((obj, idx) => (
+                      <div key={`${obj.label}-${idx}`} className="flex items-center justify-between text-xs">
+                        <span className="truncate text-amber-200">{obj.label}</span>
+                        <span className="text-slate-400">{Math.round(obj.score * 100)}%</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
         </div>
 
         {/* Right Column: Face Expression HUD + Virtual Steering Wheel HUD */}

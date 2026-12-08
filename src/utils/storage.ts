@@ -269,7 +269,7 @@ export function validateProfileJson(raw: string): { ok: true; profile: Controlle
           .filter((b: unknown) => b && typeof b === 'object')
           .map((b: Record<string, unknown>, idx: number) => ({
             id: typeof b.id === 'string' && b.id ? b.id : `imp-${Date.now()}-${idx}`,
-            handScope: (['ANY', 'HAND_1', 'HAND_2', 'DUAL', 'FACE'].includes(String(b.handScope))
+            handScope: (['ANY', 'HAND_1', 'HAND_2', 'DUAL', 'FACE', 'BODY'].includes(String(b.handScope))
               ? String(b.handScope)
               : 'ANY') as BindingRule['handScope'],
             trigger: String(b.trigger || 'OPEN_PALM') as BindingRule['trigger'],

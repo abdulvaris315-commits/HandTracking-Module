@@ -17,6 +17,8 @@ import type {
 import {
   generateHandControllerPython,
   generateMacLinuxInstallerSh,
+  generateRequirementsTxt,
+  generateSwiftPackageSnippet,
   generateWindowsInstallerBat,
   PIP_INSTALL_CMD,
 } from '../utils/pythonGenerator';
@@ -170,6 +172,22 @@ export function ProfilesPythonTab({
             >
               <Download className="h-3.5 w-3.5 text-emerald-300" />
               <span>macOS / Linux .sh</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadFile(generateRequirementsTxt(), 'requirements.txt')}
+              className="ios-spring inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 text-xs font-medium text-slate-200 hover:bg-white/[0.1] whitespace-nowrap shrink-0"
+            >
+              <Download className="h-3.5 w-3.5 text-amber-300" />
+              <span>requirements.txt</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadFile(generateSwiftPackageSnippet(), 'Package.swift')}
+              className="ios-spring inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 text-xs font-medium text-slate-200 hover:bg-white/[0.1] whitespace-nowrap shrink-0"
+            >
+              <Download className="h-3.5 w-3.5 text-violet-300" />
+              <span>iOS Package.swift</span>
             </button>
           </div>
         </section>

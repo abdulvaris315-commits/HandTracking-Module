@@ -3,11 +3,13 @@ import { motion } from 'motion/react';
 import { MapperTab } from './components/MapperTab';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { ProfilesPythonTab } from './components/ProfilesPythonTab';
+import { TestTab } from './components/TestTab';
 import { type AppTab, TopBar } from './components/TopBar';
 import { TrackingStudioTab } from './components/TrackingStudioTab';
 import { VirtualCursorOverlay } from './components/VirtualCursorOverlay';
 import { PrecisionHandTracker } from './engine/handTracker';
 import type {
+  BackgroundMode,
   ControllerProfile,
   ControllerTelemetry,
   SavedTelemetryClip,
@@ -20,6 +22,17 @@ function createIdleTelemetry(mode: 1 | 2, calibratedOffset: number): ControllerT
     hands: [],
     handCount: 0,
     face: null,
+    pose: null,
+    objects: [],
+    benchmarks: {
+      handsMs: 0,
+      faceMs: 0,
+      poseMs: 0,
+      objectsMs: 0,
+      segmentMs: 0,
+      totalMs: 0,
+      delegate: 'GPU',
+    },
     cursor: { x: 0.5, y: 0.5, active: false, clicking: false, rightClicking: false, frozen: false },
     stoppedByPalm: false,
     fps: 0,
@@ -45,6 +58,9 @@ export default function App() {
   const [storage, setStorage] = useState<StorageState>(() => loadStorageState());
   const [enableHands, setEnableHands] = useState(true);
   const [enableFace, setEnableFace] = useState(true);
+  const [enablePose, setEnablePose] = useState(false);
+  const [enableObjects, setEnableObjects] = useState(false);
+  const [backgroundMode, setBackgroundMode] = useState<BackgroundMode>('none');
   const [cursorEnabled, setCursorEnabled] = useState(true);
   const [mirror, setMirror] = useState(true);
   const [paused, setPaused] = useState(false);
@@ -72,6 +88,15 @@ export default function App() {
 
   const enableFaceRef = useRef(enableFace);
   enableFaceRef.current = enableFace;
+
+  const enablePoseRef = useRef(enablePose);
+  enablePoseRef.current = enablePose;
+
+  const enableObjectsRef = useRef(enableObjects);
+  enableObjectsRef.current = enableObjects;
+
+  const backgroundModeRef = useRef(backgroundMode);
+  backgroundModeRef.current = backgroundMode;
 
   const mirrorRef = useRef(mirror);
   mirrorRef.current = mirror;
@@ -188,6 +213,9 @@ export default function App() {
             handMode: prof.handMode,
             enableHands: enableHandsRef.current,
             enableFace: enableFaceRef.current,
+            enablePose: enablePoseRef.current,
+            enableObjects: enableObjectsRef.current,
+            backgroundMode: backgroundModeRef.current,
             palmStopDefault: prof.palmStopDefault,
             mirror: mirrorRef.current,
             sensitivity: prof.sensitivity,
@@ -377,6 +405,29 @@ export default function App() {
               onToggleHands={() => setEnableHands((v) => !v)}
               enableFace={enableFace}
               onToggleFace={() => setEnableFace((v) => !v)}
+              enablePose={enablePose}
+              onTogglePose={() => {
+                setEnablePose((v) => {
+                  if (!v && cameraState === 'active') void trackerRef.current?.ensurePose();
+                  return !v;
+                });
+              }}
+              enableObjects={enableObjects}
+              onToggleObjects={() => {
+                setEnableObjects((v) => {
+                  if (!v && cameraState === 'active') void trackerRef.current?.ensureObjects();
+                  return !v;
+                });
+              }}
+              backgroundMode={backgroundMode}
+              onCycleBackgroundMode={() => {
+                setBackgroundMode((prev) => {
+                  const next: BackgroundMode = prev === 'none' ? 'blur' : prev === 'blur' ? 'obsidian' : 'none';
+                  if (next !== 'none' && cameraState === 'active') void trackerRef.current?.ensureSegmenter();
+                  return next;
+                });
+              }}
+              getMaskCanvas={() => trackerRef.current?.getMaskCanvas() ?? null}
               cursorEnabled={cursorEnabled}
               onToggleCursor={() => setCursorEnabled((v) => !v)}
               mirror={mirror}
@@ -394,6 +445,21 @@ export default function App() {
               telemetryRef={telemetryRef}
               telemetry={telemetry}
               onSaveClip={handleSaveClip}
+            />
+          )}
+
+          {activeTab === 'test' && (
+            <TestTab
+              cameraState={cameraState}
+              onStartCamera={() => void startCamera()}
+              mirror={mirror}
+              paused={paused}
+              cursorEnabled={cursorEnabled}
+              onToggleCursor={() => setCursorEnabled((v) => !v)}
+              onCalibrateCenter={handleCalibrateCenter}
+              videoRef={videoRef}
+              telemetryRef={telemetryRef}
+              telemetry={telemetry}
             />
           )}
 

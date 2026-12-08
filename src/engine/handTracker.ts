@@ -1,9 +1,21 @@
-import { FaceLandmarker, FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+import {
+  FaceLandmarker,
+  FilesetResolver,
+  GestureRecognizer,
+  HandLandmarker,
+  ImageSegmenter,
+  ObjectDetector,
+  PoseLandmarker,
+} from '@mediapipe/tasks-vision';
 import type {
   ActionName,
+  BackgroundMode,
   BindingRule,
+  BodyLean,
+  BodyStance,
   ControllerTelemetry,
   CursorTelemetry,
+  DetectedObject,
   DynamicGesture,
   EyeGazeDirection,
   FaceBlendshapeScores,
@@ -14,16 +26,32 @@ import type {
   HeadPoseAngles,
   KeyCode,
   SensitivityConfig,
+  TaskBenchmarks,
   TrackedFace,
   TrackedHand,
+  TrackedPose,
   Vec3,
 } from '../types/controller';
 
 const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm';
+const GESTURE_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task';
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 const FACE_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+const POSE_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+const OBJECT_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite';
+const SEGMENT_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+
+const POSE_CONNECTIONS: [number, number][] = [
+  [11, 12], [11, 13], [13, 15], [12, 14], [14, 16],
+  [11, 23], [12, 24], [23, 24],
+  [23, 25], [25, 27], [24, 26], [26, 28],
+];
 
 export const HAND_CONNECTIONS: [number, number][] = [
   [0, 1], [1, 2], [2, 3], [3, 4],
@@ -170,21 +198,40 @@ function installMediaPipeLogFilter() {
   };
 }
 
+type VisionFileset = Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>;
+
 export class PrecisionHandTracker {
+  private visionFileset: VisionFileset | null = null;
+  private gestureRecognizer: GestureRecognizer | null = null;
   private handLandmarker: HandLandmarker | null = null;
   private faceLandmarker: FaceLandmarker | null = null;
+  private poseLandmarker: PoseLandmarker | null = null;
+  private objectDetector: ObjectDetector | null = null;
+  private imageSegmenter: ImageSegmenter | null = null;
   private initPromise: Promise<void> | null = null;
+  private poseInitPromise: Promise<void> | null = null;
+  private objectInitPromise: Promise<void> | null = null;
+  private segmentInitPromise: Promise<void> | null = null;
+  private activeDelegate: 'GPU' | 'CPU' = 'GPU';
+
   private filters: [PerHandFilter, PerHandFilter] = [
     this.createEmptyFilter(),
     this.createEmptyFilter(),
   ];
   private faceFilter: FaceFilterState = this.createEmptyFaceFilter();
+  private poseBank = new LandmarkOneEuroBank();
+  private poseBaselineY: number | null = null;
   private cursorFilterX = new OneEuroScalar();
   private cursorFilterY = new OneEuroScalar();
   private lastCursorPos = { x: 0.5, y: 0.5 };
   private steerFilter = new OneEuroScalar();
   private lastVideoTime = -1;
   private lastInferTs = 0;
+  private lastObjectTs = 0;
+  private lastSegmentTs = 0;
+  private cachedObjects: DetectedObject[] = [];
+  private maskCanvas: HTMLCanvasElement | null = null;
+  private maskImageData: ImageData | null = null;
   private fpsSamples: number[] = [];
   private lastFrameTs = 0;
 
@@ -215,7 +262,7 @@ export class PrecisionHandTracker {
   }
 
   public async initialize(): Promise<void> {
-    if (this.handLandmarker && this.faceLandmarker) return;
+    if ((this.gestureRecognizer || this.handLandmarker) && this.faceLandmarker) return;
     if (this.initPromise) return this.initPromise;
 
     installMediaPipeLogFilter();
@@ -223,8 +270,19 @@ export class PrecisionHandTracker {
     this.initPromise = (async () => {
       try {
         const vision = await FilesetResolver.forVisionTasks(WASM_URL);
+        this.visionFileset = vision;
 
-        const createHand = async (delegate: 'GPU' | 'CPU') =>
+        const createGesture = async (delegate: 'GPU' | 'CPU') =>
+          GestureRecognizer.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: GESTURE_MODEL_URL, delegate },
+            runningMode: 'VIDEO',
+            numHands: 2,
+            minHandDetectionConfidence: 0.55,
+            minHandPresenceConfidence: 0.55,
+            minTrackingConfidence: 0.55,
+          });
+
+        const createHandFallback = async (delegate: 'GPU' | 'CPU') =>
           HandLandmarker.createFromOptions(vision, {
             baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate },
             runningMode: 'VIDEO',
@@ -246,12 +304,29 @@ export class PrecisionHandTracker {
             minTrackingConfidence: 0.55,
           });
 
-        const [handResult, faceResult] = await Promise.all([
-          createHand('GPU').catch(() => createHand('CPU')),
-          createFace('GPU').catch(() => createFace('CPU')),
+        let usedCpu = false;
+        const [gestureOrHand, faceResult] = await Promise.all([
+          createGesture('GPU')
+            .then((g) => ({ gesture: g, hand: null as HandLandmarker | null }))
+            .catch(async () => {
+              usedCpu = true;
+              try {
+                const g = await createGesture('CPU');
+                return { gesture: g, hand: null as HandLandmarker | null };
+              } catch {
+                const h = await createHandFallback('CPU');
+                return { gesture: null as GestureRecognizer | null, hand: h };
+              }
+            }),
+          createFace('GPU').catch(() => {
+            usedCpu = true;
+            return createFace('CPU');
+          }),
         ]);
 
-        this.handLandmarker = handResult;
+        this.activeDelegate = usedCpu ? 'CPU' : 'GPU';
+        this.gestureRecognizer = gestureOrHand.gesture;
+        this.handLandmarker = gestureOrHand.hand;
         this.faceLandmarker = faceResult;
       } catch (err) {
         this.initPromise = null;
@@ -262,9 +337,90 @@ export class PrecisionHandTracker {
     return this.initPromise;
   }
 
+  public async ensurePose(): Promise<void> {
+    if (this.poseLandmarker) return;
+    if (this.poseInitPromise) return this.poseInitPromise;
+    if (!this.visionFileset) await this.initialize();
+    const vision = this.visionFileset;
+    if (!vision) return;
+
+    this.poseInitPromise = (async () => {
+      try {
+        const createPose = (delegate: 'GPU' | 'CPU') =>
+          PoseLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: POSE_MODEL_URL, delegate },
+            runningMode: 'VIDEO',
+            numPoses: 1,
+            minPoseDetectionConfidence: 0.55,
+            minPosePresenceConfidence: 0.55,
+            minTrackingConfidence: 0.55,
+          });
+        this.poseLandmarker = await createPose(this.activeDelegate).catch(() => createPose('CPU'));
+      } catch {
+        this.poseInitPromise = null;
+      }
+    })();
+    return this.poseInitPromise;
+  }
+
+  public async ensureObjects(): Promise<void> {
+    if (this.objectDetector) return;
+    if (this.objectInitPromise) return this.objectInitPromise;
+    if (!this.visionFileset) await this.initialize();
+    const vision = this.visionFileset;
+    if (!vision) return;
+
+    this.objectInitPromise = (async () => {
+      try {
+        const createObj = (delegate: 'GPU' | 'CPU') =>
+          ObjectDetector.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: OBJECT_MODEL_URL, delegate },
+            runningMode: 'VIDEO',
+            scoreThreshold: 0.42,
+            maxResults: 5,
+          });
+        this.objectDetector = await createObj(this.activeDelegate).catch(() => createObj('CPU'));
+      } catch {
+        this.objectInitPromise = null;
+      }
+    })();
+    return this.objectInitPromise;
+  }
+
+  public async ensureSegmenter(): Promise<void> {
+    if (this.imageSegmenter) return;
+    if (this.segmentInitPromise) return this.segmentInitPromise;
+    if (!this.visionFileset) await this.initialize();
+    const vision = this.visionFileset;
+    if (!vision) return;
+
+    this.segmentInitPromise = (async () => {
+      try {
+        const createSeg = (delegate: 'GPU' | 'CPU') =>
+          ImageSegmenter.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: SEGMENT_MODEL_URL, delegate },
+            runningMode: 'VIDEO',
+            outputConfidenceMasks: true,
+            outputCategoryMask: false,
+          });
+        this.imageSegmenter = await createSeg(this.activeDelegate).catch(() => createSeg('CPU'));
+      } catch {
+        this.segmentInitPromise = null;
+      }
+    })();
+    return this.segmentInitPromise;
+  }
+
+  public getMaskCanvas(): HTMLCanvasElement | null {
+    return this.maskCanvas;
+  }
+
   public resetFilters() {
     this.filters = [this.createEmptyFilter(), this.createEmptyFilter()];
     this.faceFilter = this.createEmptyFaceFilter();
+    this.poseBank.reset();
+    this.poseBaselineY = null;
+    this.cachedObjects = [];
     this.cursorFilterX.reset();
     this.cursorFilterY.reset();
     this.steerFilter.reset();
@@ -282,6 +438,9 @@ export class PrecisionHandTracker {
       handMode: 1 | 2;
       enableHands: boolean;
       enableFace: boolean;
+      enablePose?: boolean;
+      enableObjects?: boolean;
+      backgroundMode?: BackgroundMode;
       palmStopDefault: boolean;
       mirror: boolean;
       sensitivity: SensitivityConfig;
@@ -289,7 +448,11 @@ export class PrecisionHandTracker {
       calibratedOffset: number;
     }
   ): ControllerTelemetry | null {
-    if ((!this.handLandmarker && !this.faceLandmarker) || video.readyState < 2 || video.videoWidth === 0) {
+    if (
+      (!this.gestureRecognizer && !this.handLandmarker && !this.faceLandmarker) ||
+      video.readyState < 2 ||
+      video.videoWidth === 0
+    ) {
       return null;
     }
 
@@ -308,17 +471,36 @@ export class PrecisionHandTracker {
     if (this.fpsSamples.length > 16) this.fpsSamples.shift();
     const fps = this.fpsSamples.reduce((a, b) => a + b, 0) / this.fpsSamples.length;
 
-    // Derive One-Euro minCutoff & speed beta from user smoothing slider (0.15..0.85)
-    // Low alpha => silky steady (minCutoff 1.2Hz), high alpha => snappy (minCutoff 4.2Hz)
     const minCutoff = 0.8 + options.sensitivity.emaAlpha * 4.2;
     const speedBeta = 0.35 + options.sensitivity.emaAlpha * 1.1;
 
-    // 1. Dual-Hand Tracking with One-Euro Smoothing
+    const tStartTotal = performance.now();
+    let handsMs = 0;
+    let faceMs = 0;
+    let poseMs = 0;
+    let objectsMs = 0;
+    let segmentMs = 0;
+
+    // 1. Neural GestureRecognizer + 21-Point Dual-Hand Tracking
     let trackedHands: TrackedHand[] = [];
-    if (options.enableHands && this.handLandmarker) {
-      const result = this.handLandmarker.detectForVideo(video, inferTs);
-      const rawHands = result.landmarks ?? [];
-      const handednessList = result.handednesses ?? [];
+    if (options.enableHands && (this.gestureRecognizer || this.handLandmarker)) {
+      const t0 = performance.now();
+      let rawHands: { x: number; y: number; z: number }[][] = [];
+      let handednessList: { categoryName: string }[][] = [];
+      let neuralGesturesList: { categoryName: string; score: number }[][] = [];
+
+      if (this.gestureRecognizer) {
+        const res = this.gestureRecognizer.recognizeForVideo(video, inferTs);
+        rawHands = res.landmarks ?? [];
+        handednessList = res.handedness ?? [];
+        neuralGesturesList = res.gestures ?? [];
+      } else if (this.handLandmarker) {
+        const res = this.handLandmarker.detectForVideo(video, inferTs);
+        rawHands = res.landmarks ?? [];
+        handednessList = res.handednesses ?? [];
+      }
+      handsMs = performance.now() - t0;
+
       const maxHands = options.handMode;
 
       const normalizedCandidates = rawHands.map((lms, idx) => {
@@ -339,7 +521,14 @@ export class PrecisionHandTracker {
             : cx < 0.5
               ? 'Left'
               : 'Right';
-        return { mapped, cx, handedness };
+        const topNeural = neuralGesturesList[idx]?.[0];
+        return {
+          mapped,
+          cx,
+          handedness,
+          neuralGesture: topNeural?.categoryName ?? 'None',
+          neuralConfidence: topNeural?.score ?? 0,
+        };
       });
 
       normalizedCandidates.sort((a, b) => a.cx - b.cx);
@@ -357,7 +546,9 @@ export class PrecisionHandTracker {
           dtSec,
           minCutoff,
           speedBeta,
-          options.sensitivity
+          options.sensitivity,
+          item.neuralGesture,
+          item.neuralConfidence
         );
       });
 
@@ -374,10 +565,13 @@ export class PrecisionHandTracker {
       this.filters[1].bank.reset();
     }
 
-    // 2. Face 478-Point Mesh + 52 ARKit Blendshapes + 3D Head Pose with One-Euro Smoothing
+    // 2. Face 478-Point Mesh + 52 ARKit Blendshapes + 3D Head Pose
     let trackedFace: TrackedFace | null = null;
     if (options.enableFace && this.faceLandmarker) {
+      const t0 = performance.now();
       const faceRes = this.faceLandmarker.detectForVideo(video, inferTs);
+      faceMs = performance.now() - t0;
+
       const rawFace = faceRes.faceLandmarks?.[0];
       if (rawFace && rawFace.length > 0) {
         const mappedFace: Vec3[] = rawFace.map((pt) => ({
@@ -408,7 +602,180 @@ export class PrecisionHandTracker {
       this.faceFilter.bank.reset();
     }
 
-    return this.buildTelemetry(trackedHands, trackedFace, fps, nowMs, dtSec, minCutoff, speedBeta, options);
+    // 3. BlazePose 33-Point Full-Body Skeleton (Lazy-loaded on demand)
+    let trackedPose: TrackedPose | null = null;
+    if (options.enablePose) {
+      if (!this.poseLandmarker && !this.poseInitPromise) {
+        void this.ensurePose();
+      }
+      if (this.poseLandmarker) {
+        const t0 = performance.now();
+        const poseRes = this.poseLandmarker.detectForVideo(video, inferTs);
+        poseMs = performance.now() - t0;
+        const rawPose = poseRes.landmarks?.[0];
+        if (rawPose && rawPose.length >= 25) {
+          const mappedPose: Vec3[] = rawPose.map((pt) => ({
+            x: options.mirror ? 1 - pt.x : pt.x,
+            y: pt.y,
+            z: pt.z,
+          }));
+          const smoothedPose = this.poseBank.filterAll(mappedPose, dtSec, minCutoff * 0.75, speedBeta * 0.7);
+          trackedPose = this.processPose(smoothedPose);
+        } else {
+          this.poseBank.reset();
+        }
+      }
+    } else {
+      this.poseBank.reset();
+      this.poseBaselineY = null;
+    }
+
+    // 4. EfficientDet-Lite0 Object Detection (throttled ~180ms to keep 60fps silky smooth)
+    if (options.enableObjects) {
+      if (!this.objectDetector && !this.objectInitPromise) {
+        void this.ensureObjects();
+      }
+      if (this.objectDetector && nowMs - this.lastObjectTs >= 180) {
+        this.lastObjectTs = nowMs;
+        const t0 = performance.now();
+        const objRes = this.objectDetector.detectForVideo(video, inferTs);
+        objectsMs = performance.now() - t0;
+        const vw = Math.max(1, video.videoWidth);
+        const vh = Math.max(1, video.videoHeight);
+        this.cachedObjects = (objRes.detections ?? [])
+          .filter((d) => d.boundingBox && d.categories && d.categories.length > 0)
+          .map((d) => {
+            const cat = d.categories[0];
+            const bb = d.boundingBox!;
+            const nx = bb.originX / vw;
+            const nw = bb.width / vw;
+            return {
+              label: cat.categoryName || 'object',
+              score: cat.score ?? 0,
+              box: {
+                x: options.mirror ? clamp(1 - nx - nw, 0, 1) : clamp(nx, 0, 1),
+                y: clamp(bb.originY / vh, 0, 1),
+                w: clamp(nw, 0, 1),
+                h: clamp(bb.height / vh, 0, 1),
+              },
+            };
+          });
+      }
+    } else {
+      this.cachedObjects = [];
+    }
+
+    // 5. ImageSegmenter Selfie Segmentation (Studio Blur / Obsidian Cutout)
+    if (options.backgroundMode && options.backgroundMode !== 'none') {
+      if (!this.imageSegmenter && !this.segmentInitPromise) {
+        void this.ensureSegmenter();
+      }
+      if (this.imageSegmenter && nowMs - this.lastSegmentTs >= 42) {
+        this.lastSegmentTs = nowMs;
+        const t0 = performance.now();
+        this.imageSegmenter.segmentForVideo(video, inferTs, (res) => {
+          const confMask = res.confidenceMasks?.[0];
+          if (!confMask) return;
+          const mw = confMask.width;
+          const mh = confMask.height;
+          const floats = confMask.getAsFloat32Array();
+          if (!this.maskCanvas) {
+            this.maskCanvas = document.createElement('canvas');
+          }
+          if (this.maskCanvas.width !== mw || this.maskCanvas.height !== mh) {
+            this.maskCanvas.width = mw;
+            this.maskCanvas.height = mh;
+            this.maskImageData = null;
+          }
+          const mctx = this.maskCanvas.getContext('2d');
+          if (!mctx) return;
+          if (!this.maskImageData) {
+            this.maskImageData = mctx.createImageData(mw, mh);
+          }
+          const data = this.maskImageData.data;
+          for (let i = 0; i < floats.length; i++) {
+            const prob = floats[i];
+            // Soft alpha feathering around edge (0.35 -> 0.72) for clean hair/shoulder cutout
+            const alpha = clamp((prob - 0.32) / 0.42, 0, 1);
+            const idx = i * 4;
+            data[idx] = 255;
+            data[idx + 1] = 255;
+            data[idx + 2] = 255;
+            data[idx + 3] = Math.round(alpha * 255);
+          }
+          mctx.putImageData(this.maskImageData, 0, 0);
+        });
+        segmentMs = performance.now() - t0;
+      }
+    }
+
+    const benchmarks: TaskBenchmarks = {
+      handsMs: Number(handsMs.toFixed(1)),
+      faceMs: Number(faceMs.toFixed(1)),
+      poseMs: Number(poseMs.toFixed(1)),
+      objectsMs: Number(objectsMs.toFixed(1)),
+      segmentMs: Number(segmentMs.toFixed(1)),
+      totalMs: Number((performance.now() - tStartTotal).toFixed(1)),
+      delegate: this.activeDelegate,
+    };
+
+    return this.buildTelemetry(
+      trackedHands,
+      trackedFace,
+      trackedPose,
+      this.cachedObjects,
+      benchmarks,
+      fps,
+      nowMs,
+      dtSec,
+      minCutoff,
+      speedBeta,
+      options
+    );
+  }
+
+  private processPose(landmarks: Vec3[]): TrackedPose {
+    const lShoulder = landmarks[11];
+    const rShoulder = landmarks[12];
+    const lWrist = landmarks[15];
+    const rWrist = landmarks[16];
+
+    // Because landmarks may be mirrored, sort left/right horizontally for consistent shoulder tilt sign
+    const leftPt = lShoulder.x <= rShoulder.x ? lShoulder : rShoulder;
+    const rightPt = lShoulder.x <= rShoulder.x ? rShoulder : lShoulder;
+
+    const shoulderTiltDeg = clamp(
+      (Math.atan2(rightPt.y - leftPt.y, Math.max(0.04, rightPt.x - leftPt.x)) * 180) / Math.PI,
+      -45,
+      45
+    );
+
+    const torsoY = (lShoulder.y + rShoulder.y) * 0.5;
+    if (this.poseBaselineY === null) {
+      this.poseBaselineY = torsoY;
+    } else if (Math.abs(torsoY - this.poseBaselineY) < 0.08) {
+      this.poseBaselineY = this.poseBaselineY * 0.992 + torsoY * 0.008;
+    }
+
+    let lean: BodyLean = 'CENTER';
+    if (shoulderTiltDeg < -8) lean = 'LEAN_LEFT';
+    else if (shoulderTiltDeg > 8) lean = 'LEAN_RIGHT';
+
+    let stance: BodyStance = 'NEUTRAL';
+    if (lWrist && rWrist && lWrist.y < lShoulder.y - 0.08 && rWrist.y < rShoulder.y - 0.08) {
+      stance = 'HANDS_UP';
+    } else if (this.poseBaselineY !== null && torsoY - this.poseBaselineY > 0.095) {
+      stance = 'CROUCH';
+    }
+
+    return {
+      detected: true,
+      landmarks,
+      shoulderTiltDeg,
+      lean,
+      stance,
+      torsoY,
+    };
   }
 
   private processFace(
@@ -595,7 +962,9 @@ export class PrecisionHandTracker {
     dtSec: number,
     minCutoff: number,
     speedBeta: number,
-    sensitivity: SensitivityConfig
+    sensitivity: SensitivityConfig,
+    neuralGesture = 'None',
+    neuralConfidence = 0
   ): TrackedHand {
     const smoothed = filter.bank.filterAll(raw, dtSec, minCutoff, speedBeta);
 
@@ -611,7 +980,6 @@ export class PrecisionHandTracker {
     };
     const indexTip = { x: smoothed[8].x, y: smoothed[8].y };
 
-    // Use raw landmarks for instantaneous zero-delay velocity & pinch triggers
     const rawWrist = raw[0];
     const rawMiddleMcp = raw[9];
     const rawScale = Math.max(0.035, dist2D(rawWrist, rawMiddleMcp));
@@ -635,7 +1003,6 @@ export class PrecisionHandTracker {
     filter.prevScale = rawScale;
     filter.prevTimestamp = nowMs;
 
-    // Instantaneous finger extension classification on raw points for zero-delay action
     const rawPinkyMcp = raw[17];
     const fingers: FingerStates = {
       thumb: dist2D(raw[4], rawPinkyMcp) > dist2D(raw[3], rawPinkyMcp) * 1.07,
@@ -645,7 +1012,6 @@ export class PrecisionHandTracker {
       pinky: dist2D(raw[20], rawWrist) > dist2D(raw[18], rawWrist) * 1.11,
     };
 
-    // Hysteresis pinch detection (instant press, clean release without jitter)
     const pinchDist = dist2D(raw[4], raw[8]) / rawScale;
     const enterPinch = sensitivity.pinchThreshold;
     const exitPinch = sensitivity.pinchThreshold + 0.05;
@@ -655,7 +1021,7 @@ export class PrecisionHandTracker {
       filter.isPinching = false;
     }
 
-    const pose = this.classifyPose(raw, fingers, filter.isPinching);
+    const pose = this.classifyPose(raw, fingers, filter.isPinching, neuralGesture, neuralConfidence);
 
     const elapsed = nowMs - filter.lastDynamicTime;
     const swipeThresh = sensitivity.swipeVelocityThreshold;
@@ -692,16 +1058,38 @@ export class PrecisionHandTracker {
       palmScale,
       fingers,
       pose,
+      neuralGesture,
+      neuralConfidence,
       dynamic: filter.lastDynamic,
       rollAngle: clamp(rollAngle, -90, 90),
     };
   }
 
-  private classifyPose(lms: Vec3[], fingers: FingerStates, isPinching: boolean): HandPose {
+  private classifyPose(
+    lms: Vec3[],
+    fingers: FingerStates,
+    isPinching: boolean,
+    neuralGesture: string,
+    neuralConfidence: number
+  ): HandPose {
     if (isPinching) return 'PINCH';
+
+    // Fuse MediaPipe neural GestureRecognizer classifications when confidence is strong
+    if (neuralConfidence >= 0.62) {
+      if (neuralGesture === 'Victory') return 'VICTORY';
+      if (neuralGesture === 'ILoveYou') return 'I_LOVE_YOU';
+      if (neuralGesture === 'Thumb_Down') return 'THUMB_DOWN';
+      if (neuralGesture === 'Thumb_Up') return 'THUMBS_UP';
+      if (neuralGesture === 'Open_Palm') return 'OPEN_PALM';
+      if (neuralGesture === 'Closed_Fist') return 'FIST';
+      if (neuralGesture === 'Pointing_Up') return 'POINT';
+    }
+
     const nonThumbCount = [fingers.index, fingers.middle, fingers.ring, fingers.pinky].filter(Boolean).length;
     if (nonThumbCount >= 4) return 'OPEN_PALM';
     if (nonThumbCount === 0 && fingers.thumb && lms[4].y < lms[2].y - 0.018) return 'THUMBS_UP';
+    if (nonThumbCount === 0 && fingers.thumb && lms[4].y > lms[2].y + 0.02) return 'THUMB_DOWN';
+    if (fingers.index && fingers.middle && !fingers.ring && !fingers.pinky) return 'VICTORY';
     if (nonThumbCount === 0) return 'FIST';
     if (fingers.index && !fingers.middle && !fingers.ring && !fingers.pinky) return 'POINT';
     return 'NONE';
@@ -710,6 +1098,9 @@ export class PrecisionHandTracker {
   private buildTelemetry(
     hands: TrackedHand[],
     face: TrackedFace | null,
+    pose: TrackedPose | null,
+    objects: DetectedObject[],
+    benchmarks: TaskBenchmarks,
     fps: number,
     nowMs: number,
     dtSec: number,
@@ -725,15 +1116,26 @@ export class PrecisionHandTracker {
   ): ControllerTelemetry {
     const { handMode, palmStopDefault, sensitivity, bindings, calibratedOffset } = options;
 
-    // Evaluate STOP first (OPEN_PALM default universal safety stop)
+    const matchBodyTrigger = (trigger: string): boolean => {
+      if (!pose?.detected) return false;
+      if (trigger === 'BODY_LEAN_LEFT' && pose.lean === 'LEAN_LEFT') return true;
+      if (trigger === 'BODY_LEAN_RIGHT' && pose.lean === 'LEAN_RIGHT') return true;
+      if (trigger === 'HANDS_UP' && pose.stance === 'HANDS_UP') return true;
+      if (trigger === 'CROUCH' && pose.stance === 'CROUCH') return true;
+      return false;
+    };
+
     const hasStopRuleMatch = bindings.some((rule) => {
       if (!rule.enabled || rule.action !== 'STOP') return false;
+      if (rule.handScope === 'BODY' || rule.handScope === 'ANY') {
+        if (matchBodyTrigger(rule.trigger)) return true;
+      }
       if (rule.handScope === 'FACE' || rule.handScope === 'ANY') {
         if (face?.detected && (face.activeExpressions.includes(rule.trigger as FaceExpression) || face.headGesture === rule.trigger)) {
           return true;
         }
       }
-      if (rule.handScope !== 'FACE') {
+      if (rule.handScope !== 'FACE' && rule.handScope !== 'BODY') {
         return hands.some((h) => {
           if (rule.handScope === 'HAND_1' && h.id !== 1) return false;
           if (rule.handScope === 'HAND_2' && h.id !== 2) return false;
@@ -746,7 +1148,6 @@ export class PrecisionHandTracker {
     const palmOpenDetected = hands.some((h) => h.pose === 'OPEN_PALM');
     const stoppedByPalm = (palmStopDefault && palmOpenDetected) || hasStopRuleMatch;
 
-    // Steering Angle computation with One-Euro filter
     let rawAngle = 0;
     let isWheelTilting = false;
 
@@ -765,6 +1166,9 @@ export class PrecisionHandTracker {
         const blended = offsetDeg * 0.72 + h1.rollAngle * 0.45 - calibratedOffset;
         rawAngle = clamp(blended, -90, 90);
         if (Math.abs(rawAngle) > sensitivity.steeringDeadzone) isWheelTilting = true;
+      } else if (pose && pose.detected && Math.abs(pose.shoulderTiltDeg) > 4) {
+        // Full-body BlazePose shoulder-lean steering fallback when hands are free
+        rawAngle = clamp(pose.shoulderTiltDeg * 2.4 - calibratedOffset, -90, 90);
       } else if (face && face.detected) {
         rawAngle = clamp(face.headPose.roll * 2.1 - calibratedOffset, -90, 90);
       }
@@ -780,7 +1184,6 @@ export class PrecisionHandTracker {
       }
     }
 
-    // Smooth One-Euro Virtual Cursor coordinates (active box cropped for effortless reach)
     const gain = clamp(sensitivity.cursorGain ?? 1.45, 0.8, 2.2);
     let cursorActive = false;
     let cursorClicking = false;
@@ -791,12 +1194,10 @@ export class PrecisionHandTracker {
       const tip = hands[0].indexTip;
       const mappedX = clamp(0.5 + (tip.x - 0.5) * gain, 0.01, 0.99);
       const mappedY = clamp(0.5 + (tip.y - 0.5) * gain, 0.01, 0.99);
-      // One-Euro cursor filter: rock steady when hovering buttons, instant when flicking
       const fx = this.cursorFilterX.filter(mappedX, dtSec, 1.4, 2.2);
       const fy = this.cursorFilterY.filter(mappedY, dtSec, 1.4, 2.2);
       this.lastCursorPos = { x: fx, y: fy };
     } else if (!stoppedByPalm && face?.detected) {
-      // Gentle head-yaw / pitch cursor assist when hands are down
       cursorActive = true;
       const mappedX = clamp(0.5 + (face.headPose.yaw / 36) * 0.5, 0.02, 0.98);
       const mappedY = clamp(0.5 - (face.headPose.pitch / 26) * 0.5, 0.02, 0.98);
@@ -832,7 +1233,11 @@ export class PrecisionHandTracker {
         }
 
         let matched = false;
-        if (rule.handScope === 'FACE' || rule.handScope === 'ANY') {
+        if (rule.handScope === 'BODY' || rule.handScope === 'ANY') {
+          matched = matchBodyTrigger(rule.trigger);
+        }
+
+        if (!matched && (rule.handScope === 'FACE' || rule.handScope === 'ANY')) {
           if (face && face.detected) {
             if (
               face.activeExpressions.includes(rule.trigger as FaceExpression) ||
@@ -843,7 +1248,7 @@ export class PrecisionHandTracker {
           }
         }
 
-        if (!matched && rule.handScope !== 'FACE') {
+        if (!matched && rule.handScope !== 'FACE' && rule.handScope !== 'BODY') {
           matched = hands.some((h) => {
             if (rule.handScope === 'HAND_1' && h.id !== 1) return false;
             if (rule.handScope === 'HAND_2' && h.id !== 2) return false;
@@ -892,6 +1297,10 @@ export class PrecisionHandTracker {
           gestureTokens.push(face.headGesture);
         }
       }
+      if (pose && pose.detected) {
+        if (pose.stance !== 'NEUTRAL') gestureTokens.push(`BODY:${pose.stance}`);
+        else if (pose.lean !== 'CENTER') gestureTokens.push(`BODY:${pose.lean}`);
+      }
       if (gestureTokens.length === 0 && isWheelTilting) {
         gestureTokens.push('WHEEL_TILT');
       }
@@ -901,6 +1310,9 @@ export class PrecisionHandTracker {
       hands,
       handCount: hands.length,
       face,
+      pose,
+      objects,
+      benchmarks,
       cursor,
       stoppedByPalm,
       fps: Math.round(fps),
@@ -913,7 +1325,9 @@ export class PrecisionHandTracker {
       shield,
       activeKeys: Array.from(activeKeysSet),
       activeActions: Array.from(activeActionsSet),
-      activeGestureLabel: gestureTokens.join(' · ') || (hands.length || face?.detected ? 'NEUTRAL' : 'IDLE'),
+      activeGestureLabel:
+        gestureTokens.join(' · ') ||
+        (hands.length || face?.detected || pose?.detected ? 'NEUTRAL' : 'IDLE'),
       mode: handMode,
       calibratedOffset,
       inputSource: 'CAMERA',
@@ -922,30 +1336,39 @@ export class PrecisionHandTracker {
   }
 
   public dispose() {
-    if (this.handLandmarker) {
-      this.handLandmarker.close();
-      this.handLandmarker = null;
-    }
-    if (this.faceLandmarker) {
-      this.faceLandmarker.close();
-      this.faceLandmarker = null;
-    }
+    this.gestureRecognizer?.close();
+    this.gestureRecognizer = null;
+    this.handLandmarker?.close();
+    this.handLandmarker = null;
+    this.faceLandmarker?.close();
+    this.faceLandmarker = null;
+    this.poseLandmarker?.close();
+    this.poseLandmarker = null;
+    this.objectDetector?.close();
+    this.objectDetector = null;
+    this.imageSegmenter?.close();
+    this.imageSegmenter = null;
     this.initPromise = null;
+    this.poseInitPromise = null;
+    this.objectInitPromise = null;
+    this.segmentInitPromise = null;
   }
 }
 
 /**
  * Render-frame Landmark Interpolator:
- * Lerps displayed 21-point hand skeletons and 478-point face mesh at full 60-120Hz monitor refresh rate
- * so the overlay moves like liquid butter alongside live video.
+ * Lerps 33-point BlazePose skeleton, 478-point Face mesh, 21-point Dual Hands, and Object boxes
+ * at full 60-120Hz monitor refresh rate so every overlay moves like liquid butter.
  */
 export class SmoothMeshRenderer {
   private dispHands: Map<number, Vec3[]> = new Map();
   private dispFace: Vec3[] | null = null;
+  private dispPose: Vec3[] | null = null;
 
   public reset() {
     this.dispHands.clear();
     this.dispFace = null;
+    this.dispPose = null;
   }
 
   private lerpPts(prev: Vec3[] | undefined | null, target: Vec3[], factor: number): Vec3[] {
@@ -971,10 +1394,22 @@ export class SmoothMeshRenderer {
     dtSec: number,
     showFaceMesh: boolean
   ) {
-    // Exponential frame-rate independent smoothing (60Hz/120Hz consistent)
     const factor = 1 - Math.exp(-Math.max(0.001, dtSec) * 28);
 
-    // 1. Interpolated Face Mesh & Contours
+    // 1. EfficientDet Object Detection corner brackets (drawn behind landmarks)
+    if (telemetry.objects && telemetry.objects.length > 0) {
+      drawObjectsLayer(ctx, w, h, telemetry.objects);
+    }
+
+    // 2. Interpolated 33-Point BlazePose Full-Body Skeleton
+    if (telemetry.pose && telemetry.pose.detected && telemetry.pose.landmarks.length >= 25) {
+      this.dispPose = this.lerpPts(this.dispPose, telemetry.pose.landmarks, factor);
+      drawPoseLayer(ctx, w, h, { ...telemetry.pose, landmarks: this.dispPose });
+    } else {
+      this.dispPose = null;
+    }
+
+    // 3. Interpolated 478-Point Face Mesh & Contours
     if (telemetry.face && telemetry.face.detected && telemetry.face.landmarks.length >= 468) {
       this.dispFace = this.lerpPts(this.dispFace, telemetry.face.landmarks, factor);
       drawFaceOverlay(ctx, w, h, { ...telemetry.face, landmarks: this.dispFace }, showFaceMesh);
@@ -982,7 +1417,7 @@ export class SmoothMeshRenderer {
       this.dispFace = null;
     }
 
-    // 2. Interpolated Dual-Hand Skeletons
+    // 4. Interpolated Dual-Hand Skeletons + Neural Gesture Tags
     const activeIds = new Set<number>();
     const interpolatedHands: TrackedHand[] = telemetry.hands.map((hand) => {
       activeIds.add(hand.id);
@@ -1005,6 +1440,68 @@ export class SmoothMeshRenderer {
 
     drawHandsLayer(ctx, w, h, interpolatedHands, telemetry.stoppedByPalm);
   }
+}
+
+function drawPoseLayer(ctx: CanvasRenderingContext2D, w: number, h: number, pose: TrackedPose) {
+  const pts = pose.landmarks;
+  ctx.save();
+  ctx.strokeStyle = pose.stance === 'HANDS_UP' ? 'rgba(52, 211, 153, 0.85)' : 'rgba(167, 139, 250, 0.68)';
+  ctx.lineWidth = 2.6;
+  ctx.lineCap = 'round';
+  for (const [a, b] of POSE_CONNECTIONS) {
+    const pa = pts[a];
+    const pb = pts[b];
+    if (!pa || !pb) continue;
+    ctx.beginPath();
+    ctx.moveTo(pa.x * w, pa.y * h);
+    ctx.lineTo(pb.x * w, pb.y * h);
+    ctx.stroke();
+  }
+
+  const keyJoints = [11, 12, 13, 14, 15, 16, 23, 24];
+  for (const idx of keyJoints) {
+    const pt = pts[idx];
+    if (!pt) continue;
+    ctx.fillStyle = '#c4b5fd';
+    ctx.beginPath();
+    ctx.arc(pt.x * w, pt.y * h, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawObjectsLayer(ctx: CanvasRenderingContext2D, w: number, h: number, objects: DetectedObject[]) {
+  ctx.save();
+  ctx.font = '600 10px "JetBrains Mono", monospace';
+  for (const obj of objects) {
+    const x = obj.box.x * w;
+    const y = obj.box.y * h;
+    const bw = obj.box.w * w;
+    const bh = obj.box.h * h;
+    const corner = Math.min(18, bw * 0.25, bh * 0.25);
+
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    // Top-left
+    ctx.moveTo(x, y + corner); ctx.lineTo(x, y); ctx.lineTo(x + corner, y);
+    // Top-right
+    ctx.moveTo(x + bw - corner, y); ctx.lineTo(x + bw, y); ctx.lineTo(x + bw, y + corner);
+    // Bottom-right
+    ctx.moveTo(x + bw, y + bh - corner); ctx.lineTo(x + bw, y + bh); ctx.lineTo(x + bw - corner, y + bh);
+    // Bottom-left
+    ctx.moveTo(x + corner, y + bh); ctx.lineTo(x, y + bh); ctx.lineTo(x, y + bh - corner);
+    ctx.stroke();
+
+    const label = `${obj.label.toUpperCase()} ${Math.round(obj.score * 100)}%`;
+    const tw = ctx.measureText(label).width;
+    const ly = Math.max(16, y - 6);
+    ctx.fillStyle = 'rgba(7, 9, 15, 0.82)';
+    ctx.fillRect(x, ly - 11, tw + 10, 15);
+    ctx.fillStyle = '#fde68a';
+    ctx.fillText(label, x + 5, ly);
+  }
+  ctx.restore();
 }
 
 export function drawFaceOverlay(
@@ -1179,7 +1676,11 @@ function drawHandsLayer(
       ctx.fill();
     }
 
-    const tag = isStopPalm ? `H${hand.id} STOP` : `H${hand.id} ${hand.pose}`;
+    const confSuffix =
+      !isStopPalm && hand.neuralConfidence >= 0.62 && hand.neuralGesture !== 'None'
+        ? ` ${Math.round(hand.neuralConfidence * 100)}%`
+        : '';
+    const tag = isStopPalm ? `H${hand.id} STOP` : `H${hand.id} ${hand.pose}${confSuffix}`;
     ctx.font = '600 10px "JetBrains Mono", monospace';
     const textW = ctx.measureText(tag).width;
     const lx = clamp(hand.center.x * w - textW * 0.5, 8, w - textW - 14);
